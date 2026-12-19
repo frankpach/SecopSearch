@@ -25,11 +25,12 @@ def test_los_recursos_existen_en_el_repositorio(monkeypatch):
     assert os.path.isfile(ruta_recurso("assets", "logo.ico"))
 
 
-def test_el_spec_empaqueta_los_recursos_y_el_icono():
-    with open(os.path.join(RAIZ, "SECOP_Diligencia.spec"), encoding="utf-8") as f:
+@pytest.mark.parametrize("nombre", ["SECOP_Diligencia.spec", "SECOP_Hibrido.spec"])
+def test_el_spec_empaqueta_los_recursos_y_el_icono(nombre):
+    with open(os.path.join(RAIZ, nombre), encoding="utf-8") as f:
         spec = f.read()
     assert "('assets', 'assets')" in spec and "icon='assets/logo.ico'" in spec
-    assert "('.env', '.')" in spec                         # lo existente se conserva
+    assert ".env" not in spec                              # el exe se distribuye: sin credenciales
 
 
 def test_icono_valido_devuelve_logo_pequeno(app, monkeypatch):

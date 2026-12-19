@@ -22,19 +22,28 @@ Or run standalone:
 """
 
 import os
+import re
+import sys
 import json
-from datetime import datetime
+import time
+import unicodedata
+from datetime import datetime, timezone
 from typing import Optional
 
 import requests
 from mcp.server.fastmcp import FastMCP
 
+from search import CAMPOS_DATASET, Filtros, condiciones, escapar_soql, orden_dataset, url_de
+
 # =============================================================================
 # CONFIG
 # =============================================================================
-ENV_FILE = ".env"
-HISTORIAL_FILE = "empresas_historial.json"
-HISTORIAL_ENTIDADES_FILE = "entidades_historial.json"
+# Junto al script (o al exe), no en el directorio de trabajo: por stdio lo arranca el
+# cliente MCP desde cualquier carpeta.
+BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+ENV_FILE = os.path.join(BASE_DIR, ".env")
+HISTORIAL_FILE = os.path.join(BASE_DIR, "empresas_historial.json")
+HISTORIAL_ENTIDADES_FILE = os.path.join(BASE_DIR, "entidades_historial.json")
 BASE_URL = "https://www.datos.gov.co/resource"
 CONTRACT_URL_PREFIX = "https://community.secop.gov.co/Public/Tendering/ContractDetailView/Index?UniqueIdentifier="
 
@@ -70,7 +79,6 @@ def guardar_historial(empresas_dict):
         with open(HISTORIAL_FILE, "w", encoding="utf-8") as f:
             json.dump(lista, f, indent=2, ensure_ascii=False)
     except Exception as e:
-        import sys
         sys.stderr.write(f"[WARN] No se pudo guardar historial empresas: {e}\n")
 
 
@@ -96,7 +104,6 @@ def guardar_historial_entidades(entidades_dict):
         with open(HISTORIAL_ENTIDADES_FILE, "w", encoding="utf-8") as f:
             json.dump(lista, f, indent=2, ensure_ascii=False)
     except Exception as e:
-        import sys
         sys.stderr.write(f"[WARN] No se pudo guardar historial entidades: {e}\n")
 
 
@@ -129,7 +136,7 @@ class SECOPClient:
 
     def get(self, dataset_id, params=None):
         url = f"{BASE_URL}/{dataset_id}.json"
-        response = self.session.get(url, params=params, auth=self.auth, timeout=60)
+        response = self.session.get(url, params=params, auth=self.auth, timeout=120)
         response.raise_for_status()
         return response.json()
 
@@ -140,16 +147,98 @@ class SECOPClient:
         return response.json()
 
 
-def _escape_sql(val):
-    return str(val).replace("'", "''")
-
-
-def _build_where(conditions):
-    return " AND ".join(conditions) if conditions else ""
-
-
 client = SECOPClient()
 mcp = FastMCP("secop")
+
+
+# =============================================================================
+# BUSQUEDA (filtros compartidos con la app de escritorio, ver search.py)
+# =============================================================================
+MAX_VALORES = 100           # mas coincidencias que esto no caben en un IN (...)
+VALORES_TTL = 6 * 3600      # segundos
+_valores_cache = {}
+
+# Columnas de texto que se filtran por sus valores reales: LIKE distingue tildes y recorre
+# todo el dataset (~1 min); comparar aqui y filtrar por valor exacto tarda segundos.
+CAMPOS_POR_VALOR = (("entidad_nombre", "entidad"), ("modalidad", "modalidad"),
+                    ("estado", "estado"), ("departamento", "departamento"))
+
+
+def _normalizar(txt):
+    sin_tildes = unicodedata.normalize("NFKD", str(txt)).encode("ascii", "ignore").decode()
+    return sin_tildes.upper()
+
+
+def _valores_columna(dataset_id, col):
+    """Valores distintos de una columna, en cache durante VALORES_TTL."""
+    guardado = _valores_cache.get((dataset_id, col))
+    if guardado and time.monotonic() - guardado[0] < VALORES_TTL:
+        return guardado[1]
+    filas = client.get(dataset_id, {"$select": col, "$group": col, "$limit": 50000})
+    valores = [f[col] for f in filas if f.get(col)]
+    _valores_cache[(dataset_id, col)] = (time.monotonic(), valores)
+    return valores
+
+
+def _condicion_por_valor(dataset_id, col, texto):
+    """Condicion SoQL para los valores que contienen todas las palabras de `texto`, sin
+    distinguir mayusculas ni tildes. None si ningun valor coincide."""
+    palabras = _normalizar(texto).split()
+    hallados = [v for v in _valores_columna(dataset_id, col)
+                if all(p in _normalizar(v) for p in palabras)]
+    if not hallados:
+        return None
+    if len(hallados) > MAX_VALORES:
+        # '_' acepta cualquier caracter: cubre las vocales con tilde y la ene
+        return " AND ".join(f"upper({col}) LIKE '%{escapar_soql(re.sub('[AEIOUN]', '_', p))}%'"
+                            for p in palabras)
+    return f"{col} in ({', '.join(chr(39) + escapar_soql(v) + chr(39) for v in hallados)})"
+
+
+def _consultar(dataset_id, filtros, limit, offset):
+    """(filas, mensaje). Si no se pudo consultar, filas es None y mensaje dice por que."""
+    f = filtros.limpio()
+    if f.vacio():
+        return None, "Error: Debe proporcionar al menos un filtro ademas de las fechas."
+    errores = f.errores()
+    if errores:
+        return None, "Error: " + " ".join(errores)
+    if f.entidad_nit:
+        f.entidad_nombre = ""       # con NIT el nombre sobra, igual que en la app
+
+    try:
+        extra = []
+        for campo, etiqueta in CAMPOS_POR_VALOR:
+            texto = getattr(f, campo)
+            if not texto:
+                continue
+            cond = _condicion_por_valor(dataset_id, CAMPOS_DATASET[dataset_id][campo], texto)
+            if cond is None:
+                return None, f"Ningun valor de {etiqueta} coincide con '{texto}'."
+            extra.append(cond)
+            setattr(f, campo, "")
+        conds, q_text = condiciones(dataset_id, f)
+        params = {"$limit": max(1, min(int(limit), 1000)), "$offset": max(0, int(offset)),
+                  "$order": orden_dataset(dataset_id, f) + " NULL LAST"}
+        if conds or extra:
+            params["$where"] = " AND ".join(conds + extra)
+        if q_text:
+            params["$q"] = q_text
+        return client.get(dataset_id, params), ""
+    except Exception as e:
+        return None, f"Error consultando SECOP: {e}"
+
+
+def _pesos(valor):
+    try:
+        return f"${float(valor or 0):,.0f}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _corto(texto, n=200):
+    texto = " ".join(str(texto or "N/A").split())
+    return texto if len(texto) <= n else texto[:n - 3] + "..."
 
 
 # =============================================================================
@@ -188,7 +277,7 @@ def secop_search_and_save_company(nit: str) -> str:
         nit: Supplier NIT (without verification digit).
     """
     try:
-        data = client.get("jbjy-vk9h", {"$where": f"documento_proveedor='{_escape_sql(nit)}'", "$limit": 1})
+        data = client.get("jbjy-vk9h", {"$where": f"documento_proveedor='{escapar_soql(nit)}'", "$limit": 1})
     except Exception as e:
         return f"Error buscando empresa: {e}"
 
@@ -229,34 +318,43 @@ def secop_query_contracts(
     entidad_nombre: Optional[str] = None,
     entidad_nit: Optional[str] = None,
     limit: int = 50,
+    texto: Optional[str] = None,
+    fecha_desde: Optional[str] = None,
+    fecha_hasta: Optional[str] = None,
+    valor_min: Optional[str] = None,
+    valor_max: Optional[str] = None,
+    estado: Optional[str] = None,
+    modalidad: Optional[str] = None,
+    departamento: Optional[str] = None,
+    offset: int = 0,
 ) -> str:
-    """Query SECOP II electronic contracts by supplier NIT, UNSPSC code, or buyer entity.
+    """Query SECOP II electronic contracts, most recently signed first.
+
+    At least one filter other than dates is required. Filters are combined with AND.
 
     Args:
-        nit: Supplier NIT (without verification digit). Optional for broad searches.
-        unspsc: UNSPSC product/service classification code (partial match allowed).
-        entidad_nombre: Buyer entity name (partial match).
-        entidad_nit: Buyer entity NIT (exact match).
-        limit: Max records to return (default 50).
+        nit: Supplier NIT (without verification digit).
+        unspsc: UNSPSC code (partial match).
+        entidad_nombre: Buyer entity name; all words must match, ignoring case and accents.
+        entidad_nit: Buyer entity NIT (exact match; takes precedence over the name).
+        limit: Max records, 1-1000 (default 50).
+        texto: Full-text search over the record. Accent-sensitive: try both "logistico" and "logístico".
+        fecha_desde: Signature date from, YYYY-MM-DD.
+        fecha_hasta: Signature date to, YYYY-MM-DD.
+        valor_min: Minimum contract value in COP.
+        valor_max: Maximum contract value in COP.
+        estado: Status, e.g. "En ejecución", "Cerrado".
+        modalidad: Contracting modality, e.g. "Contratación directa".
+        departamento: Buyer entity department.
+        offset: Records to skip, for pagination.
     """
-    conds = []
-    if nit:
-        conds.append(f"documento_proveedor='{_escape_sql(nit)}'")
-    if unspsc:
-        conds.append(f"codigo_de_categoria_principal LIKE '%{_escape_sql(unspsc)}%'")
-    if entidad_nombre:
-        conds.append(f"nombre_entidad LIKE '%{_escape_sql(entidad_nombre)}%'")
-    if entidad_nit:
-        conds.append(f"nit_entidad='{_escape_sql(entidad_nit)}'")
-
-    if not conds:
-        return "Error: Debe proporcionar al menos un filtro (nit, unspsc, entidad_nombre o entidad_nit)."
-
-    params = {"$where": _build_where(conds), "$limit": limit, "$order": "fecha_de_firma DESC"}
-    try:
-        data = client.get("jbjy-vk9h", params)
-    except Exception as e:
-        return f"Error querying contracts: {e}"
+    data, error = _consultar("jbjy-vk9h", Filtros(
+        texto=texto, nit_proveedor=nit, entidad_nombre=entidad_nombre, entidad_nit=entidad_nit,
+        unspsc=unspsc, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta, valor_min=valor_min,
+        valor_max=valor_max, modalidad=modalidad, estado=estado, departamento=departamento),
+        limit, offset)
+    if data is None:
+        return error
 
     if not data:
         return "No se encontraron contratos con los filtros especificados."
@@ -270,9 +368,10 @@ def secop_query_contracts(
             f"Proveedor: {r.get('proveedor_adjudicado', 'N/A')} | "
             f"Entidad: {r.get('nombre_entidad', 'N/A')} | "
             f"Estado: {r.get('estado_contrato', 'N/A')} | "
-            f"Valor: ${float(r.get('valor_del_contrato', 0) or 0):,.0f} | "
-            f"Fecha Firma: {str(r.get('fecha_de_firma', ''))[:10]}"
+            f"Valor: {_pesos(r.get('valor_del_contrato'))} | "
+            f"Fecha Firma: {str(r.get('fecha_de_firma') or 'N/A')[:10]}"
         )
+        lines.append(f"   Objeto: {_corto(r.get('objeto_del_contrato'))}")
         if contract_url:
             lines.append(f"   [Ver contrato en SECOP]({contract_url})")
         lines.append("")
@@ -286,34 +385,43 @@ def secop_query_processes(
     entidad_nombre: Optional[str] = None,
     entidad_nit: Optional[str] = None,
     limit: int = 50,
+    texto: Optional[str] = None,
+    fecha_desde: Optional[str] = None,
+    fecha_hasta: Optional[str] = None,
+    valor_min: Optional[str] = None,
+    valor_max: Optional[str] = None,
+    estado: Optional[str] = None,
+    modalidad: Optional[str] = None,
+    departamento: Optional[str] = None,
+    offset: int = 0,
 ) -> str:
-    """Query SECOP II procurement processes by supplier NIT, UNSPSC, or buyer entity.
+    """Query SECOP II procurement processes (tenders), most recent first.
+
+    At least one filter other than dates is required. Filters are combined with AND.
 
     Args:
-        nit: Supplier NIT (without verification digit). Optional for broad searches.
+        nit: Supplier NIT (without verification digit).
         unspsc: UNSPSC code (partial match).
-        entidad_nombre: Buyer entity name (partial match).
-        entidad_nit: Buyer entity NIT (exact match).
-        limit: Max records (default 50).
+        entidad_nombre: Buyer entity name; all words must match, ignoring case and accents.
+        entidad_nit: Buyer entity NIT (exact match; takes precedence over the name).
+        limit: Max records, 1-1000 (default 50).
+        texto: Full-text search over the record. Accent-sensitive: try both "logistico" and "logístico".
+        fecha_desde: Publication date from, YYYY-MM-DD.
+        fecha_hasta: Publication date to, YYYY-MM-DD.
+        valor_min: Minimum base price in COP.
+        valor_max: Maximum base price in COP.
+        estado: Status, e.g. "Publicado", "Seleccionado".
+        modalidad: Contracting modality, e.g. "Contratación directa".
+        departamento: Buyer entity department.
+        offset: Records to skip, for pagination.
     """
-    conds = []
-    if nit:
-        conds.append(f"nit_del_proveedor_adjudicado='{_escape_sql(nit)}'")
-    if unspsc:
-        conds.append(f"codigo_principal_de_categoria LIKE '%{_escape_sql(unspsc)}%'")
-    if entidad_nombre:
-        conds.append(f"entidad LIKE '%{_escape_sql(entidad_nombre)}%'")
-    if entidad_nit:
-        conds.append(f"nit_entidad='{_escape_sql(entidad_nit)}'")
-
-    if not conds:
-        return "Error: Debe proporcionar al menos un filtro (nit, unspsc, entidad_nombre o entidad_nit)."
-
-    params = {"$where": _build_where(conds), "$limit": limit, "$order": "fecha_adjudicacion DESC"}
-    try:
-        data = client.get("p6dx-8zbt", params)
-    except Exception as e:
-        return f"Error querying processes: {e}"
+    data, error = _consultar("p6dx-8zbt", Filtros(
+        texto=texto, nit_proveedor=nit, entidad_nombre=entidad_nombre, entidad_nit=entidad_nit,
+        unspsc=unspsc, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta, valor_min=valor_min,
+        valor_max=valor_max, modalidad=modalidad, estado=estado, departamento=departamento),
+        limit, offset)
+    if data is None:
+        return error
 
     if not data:
         return "No se encontraron procesos con los filtros especificados."
@@ -325,9 +433,16 @@ def secop_query_processes(
             f"Proveedor: {r.get('nombre_del_proveedor', 'N/A')} | "
             f"Entidad: {r.get('entidad', 'N/A')} | "
             f"Estado: {r.get('estado_del_procedimiento', 'N/A')} | "
-            f"Adjudicacion: ${float(r.get('valor_total_adjudicacion', 0) or 0):,.0f} | "
-            f"Modalidad: {r.get('modalidad_de_contratacion', 'N/A')}"
+            f"Precio base: {_pesos(r.get('precio_base'))} | "
+            f"Adjudicacion: {_pesos(r.get('valor_total_adjudicacion'))} | "
+            f"Modalidad: {r.get('modalidad_de_contratacion', 'N/A')} | "
+            f"Publicado: {str(r.get('fecha_de_publicacion_del') or 'N/A')[:10]}"
         )
+        lines.append(f"   Objeto: {_corto(r.get('descripci_n_del_procedimiento'))}")
+        url = url_de(r.get("urlproceso"))
+        if url:
+            lines.append(f"   [Ver proceso en SECOP]({url})")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -339,7 +454,7 @@ def secop_query_supplier(nit: str) -> str:
         nit: Supplier NIT (without verification digit).
     """
     try:
-        data = client.get("qmzu-gj57", {"$where": f"nit='{_escape_sql(nit)}'", "$limit": 10})
+        data = client.get("qmzu-gj57", {"$where": f"nit='{escapar_soql(nit)}'", "$limit": 10})
     except Exception as e:
         return f"Error querying supplier registry: {e}"
 
@@ -392,13 +507,13 @@ def secop_query_sanctions(name: str, limit: int = 50) -> str:
                     lines.append(
                         f"- {r.get('nombre_proveedor_objeto_de', 'N/A')} | "
                         f"Tipo: {r.get('tipo_de_sancion', 'N/A')} | "
-                        f"Valor: ${float(r.get('valor', 0) or 0):,.0f} | "
+                        f"Valor: {_pesos(r.get('valor'))} | "
                         f"Estado: {r.get('estado', 'N/A')}"
                     )
                 else:
                     lines.append(
                         f"- {r.get('nombre_contratista', 'N/A')} | "
-                        f"Valor: ${float(r.get('valor_sancion', 0) or 0):,.0f} | "
+                        f"Valor: {_pesos(r.get('valor_sancion'))} | "
                         f"Resolucion: {r.get('numero_de_resolucion', 'N/A')}"
                     )
         lines.append("")
@@ -407,14 +522,15 @@ def secop_query_sanctions(name: str, limit: int = 50) -> str:
 
 @mcp.tool()
 def secop_get_dataset_info() -> str:
-    """Get freshness status (last update) for all SECOP datasets."""
+    """Get last update date (UTC) and record count for all SECOP datasets."""
     lines = ["# Estado de Datasets SECOP", ""]
     for ds_id, ds_name in DOMAINS.items():
         try:
             meta = client.get_metadata(ds_id)
-            updated = meta.get("updatedAt", meta.get("rowsUpdatedAt", "N/A"))
-            count = meta.get("rowsUpdatedBy", "N/A")
-            lines.append(f"- **{ds_name}** | Ultima actualizacion: `{updated}` | Registros: `{count}`")
+            ts = meta.get("rowsUpdatedAt")
+            updated = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d") if ts else "N/A"
+            count = int(client.get(ds_id, {"$select": "count(*) as n"})[0]["n"])
+            lines.append(f"- **{ds_name}** | Ultima actualizacion: {updated} | Registros: {count:,}")
         except Exception as e:
             lines.append(f"- **{ds_name}** | Error: {str(e)[:60]}")
     return "\n".join(lines)

@@ -5,7 +5,7 @@ a = Analysis(
     ['app_secop.py'],
     pathex=[],
     binaries=[],
-    datas=[('.env', '.'), ('empresas_historial.json', '.'), ('entidades_historial.json', '.'), ('assets', 'assets')],
+    datas=[('empresas_historial.json', '.'), ('entidades_historial.json', '.'), ('assets', 'assets')],
     hiddenimports=['pandas', 'openpyxl', 'requests'],
     hookspath=[],
     hooksconfig={},
