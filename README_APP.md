@@ -24,7 +24,7 @@ Esta herramienta permite realizar debida diligencia automatizada sobre empresas 
 
 El directorio se guarda en `%APPDATA%\SecopSearch\directorio.json` (empresas, entidades, busquedas guardadas y preferencias). La primera vez se importan `empresas_historial.json` y `entidades_historial.json` (si existen) y se dejan copias `.bak`; los originales no se borran. Si el archivo se danara, se respalda como `directorio.json.corrupto-<fecha>` y se crea uno nuevo. Si no se puede leer (p. ej. bloqueado por otro programa) o no se puede respaldar, la app avisa y no guarda cambios en esa sesion, para no sobrescribirlo; cierre el otro programa y reinicie.
 
-El servidor MCP (`mcp_secop.py`) sigue usando sus propios `empresas_historial.json` y `entidades_historial.json` y no se sincroniza con este directorio.
+El servidor MCP (`mcp_secop.py`) sigue usando sus propios `empresas_historial.json` y `entidades_historial.json` (junto al script o al exe) y no se sincroniza con este directorio. Sus herramientas de contratos y procesos usan los mismos filtros que la app (`search.py`).
 
 Al filtrar por UNSPSC, modalidad, estado o departamento, los datasets que no tienen esa columna (p. ej. SECOP Integrado no tiene UNSPSC) se omiten y la barra de estado lo indica. Los NIT se aceptan con puntos y guion (`900.123.456-7`) y se consultan sin ellos. Si se elige una entidad del directorio que tiene NIT, se filtra solo por ese NIT (su nombre o alias no se usa como criterio). Con el panel "Filtros avanzados" plegado, los filtros que tenga escritos se siguen aplicando: la casilla muestra "Filtros avanzados activos (n)" y el pie de la tabla los lista.
 
@@ -85,6 +85,8 @@ password=TU_PASSWORD
 ```
 
 > **Nota**: Si no hay credenciales validas, la app funciona en modo publico (limitado).
+
+> El `.env` no se empaqueta en los ejecutables ni se sube a git. Para usar credenciales con un `.exe`, ponga su propio `.env` en la misma carpeta.
 
 ## Empresas preconfiguradas
 
