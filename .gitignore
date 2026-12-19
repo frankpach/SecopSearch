@@ -16,3 +16,9 @@ build
 dist/
 *.key
 *.crt
+
+# Credenciales y claves
+.env.*
+*.pem
+*.p12
+*.pfx

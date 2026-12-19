@@ -1,0 +1,19 @@
+#!/bin/sh
+# Impide que credenciales, claves o ejecutables entren en un commit.
+# Activar una vez por clon: git config core.hooksPath .githooks
+malos=$(git diff --cached --name-only --diff-filter=ACMR |
+        grep -iE '(^|/)\.env(\.|$)|\.(key|pem|p12|pfx|crt|exe|zip)$|^dist/')
+if [ -n "$malos" ]; then
+    echo "Commit bloqueado, archivos no permitidos:" >&2
+    echo "$malos" >&2
+    exit 1
+fi
+[ -f .env ] || exit 0
+tr -d '\r' < .env | grep -v '^[[:space:]]*#' | while IFS='=' read -r clave valor; do
+    # 'user' es el correo, que ya figura como autor de los commits
+    { [ "$clave" = user ] || [ ${#valor} -lt 6 ]; } && continue
+    if git grep --cached -qF -e "$valor"; then
+        echo "Commit bloqueado: el valor de '$clave' del .env aparece en un archivo." >&2
+        exit 1
+    fi
+done

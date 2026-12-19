@@ -88,6 +88,8 @@ password=TU_PASSWORD
 
 > El `.env` no se empaqueta en los ejecutables ni se sube a git. Para usar credenciales con un `.exe`, ponga su propio `.env` en la misma carpeta.
 
+> Tras clonar, active el bloqueo de credenciales: `git config core.hooksPath .githooks`.
+
 ## Empresas preconfiguradas
 
 Las siguientes empresas estan precargadas para consulta rapida:
